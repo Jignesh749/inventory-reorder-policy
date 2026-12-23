@@ -99,15 +99,26 @@ def rule_of_thumb(s: pd.DataFrame, weeks_cover: float = 2.0, order_weeks: float 
     return p
 
 
-def simulate(p: pd.DataFrame, days: int = 365, seed: int = 7) -> pd.DataFrame:
+def simulate(p: pd.DataFrame, days: int = 365, seed: int = 7, demand_paths: np.ndarray | None = None) -> pd.DataFrame:
     """Daily (s, Q) simulation with lost sales on fresh demand and stochastic lead times.
-    Returns fill rate, average inventory value and order count per SKU."""
+    Returns fill rate, average inventory value and order count per SKU.
+
+    By default demand is drawn from each SKU's true generating process. Pass
+    ``demand_paths`` (n_skus x days) to replay a given demand path instead, e.g. one
+    bootstrapped from history, so a policy can be tuned without seeing the process
+    it will be evaluated on."""
     rng = np.random.default_rng(seed)
     rows = []
-    for s in p.itertuples():
-        r = 1 / s.dispersion
-        prob = r / (r + s.mean_daily)
-        demand = rng.negative_binomial(r, prob, days)
+    for i, s in enumerate(p.itertuples()):
+        if demand_paths is not None:
+            demand = demand_paths[i, :days]
+            # common random numbers: each SKU gets its own pre-drawn lead-time shocks, so a
+            # change to one SKU's reorder point cannot reshuffle the lead times of any other
+            lt_shocks = np.random.default_rng([seed, i]).standard_normal(days)
+        else:
+            r = 1 / s.dispersion
+            prob = r / (r + s.mean_daily)
+            demand = rng.negative_binomial(r, prob, days)
         on_hand = s.reorder_point + s.order_qty / 2
         pipeline: list[tuple[int, float]] = []
         served = inv_sum = orders = 0.0
@@ -120,10 +131,68 @@ def simulate(p: pd.DataFrame, days: int = 365, seed: int = 7) -> pd.DataFrame:
             on_hand -= sold
             position = on_hand + sum(q for _, q in pipeline)
             if position <= s.reorder_point:
-                lt = max(1, int(round(rng.normal(s.lead_mean, s.lead_mean * s.lead_cv))))
+                shock = lt_shocks[int(orders)] if demand_paths is not None else rng.normal()
+                lt = max(1, int(round(s.lead_mean + shock * s.lead_mean * s.lead_cv)))
                 pipeline.append((t + lt, s.order_qty))
                 orders += 1
             inv_sum += on_hand
         rows.append({"sku": s.sku, "fill_rate": served / max(demand.sum(), 1), "avg_inventory_value": inv_sum / days * s.unit_cost,
                      "orders": orders, "lost_sales_value": (demand.sum() - served) * s.unit_cost})
     return pd.DataFrame(rows)
+
+
+def bootstrap_demand(hist: np.ndarray, days: int = 365, block: int = 7, seed: int = 0) -> np.ndarray:
+    """Moving-block bootstrap of each SKU's demand history: whole weeks are resampled so
+    the lumpiness of the real series is kept, with no assumption about its distribution."""
+    rng = np.random.default_rng(seed)
+    n, h = hist.shape
+    n_blocks = -(-days // block)
+    starts = rng.integers(0, h - block + 1, size=(n, n_blocks))
+    idx = (starts[:, :, None] + np.arange(block)).reshape(n, -1)[:, :days]
+    return np.take_along_axis(hist, idx, axis=1)
+
+
+def calibrate_by_simulation(p: pd.DataFrame, hist: np.ndarray, fill: dict | None = None, n_paths: int = 20,
+                            rounds: int = 12, seed: int = 100) -> pd.DataFrame:
+    """Correct the normal-approximation safety stock SKU by SKU.
+
+    The fill-rate formula assumes normal lead-time demand, which undershoots for lumpy
+    items and overshoots where large order quantities already protect the item. Here each
+    SKU's safety stock is bisected (floored at zero) until its simulated fill rate, pooled
+    over ``n_paths`` demand paths bootstrapped from *history*, just meets its class target.
+    Lead times use their own seeds, so nothing from the evaluation run is reused."""
+    fill = fill or FILL_RATE_BY_CLASS
+    target = p.abc.map(fill).to_numpy()
+    base_ss = p.safety_stock.to_numpy(dtype=float)
+    ltd = (p.d_mean * p.lead_mean).to_numpy()
+    paths = [bootstrap_demand(hist, seed=seed + k) for k in range(n_paths)]
+    lo = np.zeros(len(p))
+    hi = np.maximum(2 * base_ss, base_ss + 3 * np.sqrt(np.maximum(ltd, 1)) + 1)
+
+    def pooled_fill(ss: np.ndarray) -> np.ndarray:
+        q = p.assign(safety_stock=ss, reorder_point=np.ceil(ltd + ss))
+        served = demand = 0.0
+        for k, path in enumerate(paths):
+            sim = simulate(q, seed=seed + 1000 + k, demand_paths=path)
+            d = path.sum(1)
+            served = served + sim.fill_rate.to_numpy() * np.maximum(d, 1)
+            demand = demand + np.maximum(d, 1)
+        return served / demand
+
+    # make sure the upper end really meets the target; widen it where it doesn't
+    for _ in range(3):
+        short = pooled_fill(hi) < target
+        if not short.any():
+            break
+        hi[short] *= 2
+    for _ in range(rounds):
+        mid = np.ceil((lo + hi) / 2)
+        ok = pooled_fill(mid) >= target
+        hi = np.where(ok, mid, hi)
+        lo = np.where(ok, lo, mid)
+    hi[pooled_fill(np.zeros(len(p))) >= target] = 0.0   # bisection never tries zero itself
+    out = p.copy()
+    out["safety_stock_formula"] = base_ss
+    out["safety_stock"] = hi
+    out["reorder_point"] = np.ceil(ltd + hi)
+    return out

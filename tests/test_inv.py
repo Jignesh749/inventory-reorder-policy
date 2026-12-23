@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from invpolicy.core import (demand_history, make_skus, normal_loss, policy, rule_of_thumb, segment, simulate,
+from invpolicy.core import (bootstrap_demand, calibrate_by_simulation, demand_history, make_skus, normal_loss, policy, rule_of_thumb, segment, simulate,
                             z_for_fill_rate)
 
 
@@ -41,3 +41,31 @@ def test_simulation_never_sells_more_than_demand():
                       "reorder_point": [0.0], "order_qty": [1.0], "unit_cost": [10.0]})
     r = simulate(p).iloc[0]
     assert 0 <= r.fill_rate <= 1
+
+
+def test_bootstrap_keeps_shape_and_only_resamples_history():
+    skus = make_skus(20)
+    hist = demand_history(skus, days=120)
+    boot = bootstrap_demand(hist, days=365, seed=3)
+    assert boot.shape == (20, 365)
+    for i in range(20):
+        assert set(np.unique(boot[i])) <= set(np.unique(hist[i]))
+
+
+def test_calibration_meets_targets_on_its_own_paths_and_never_goes_negative():
+    skus = make_skus(40)
+    hist = demand_history(skus)
+    seg = segment(skus, hist)
+    base = policy(seg)
+    cal = calibrate_by_simulation(base, hist, n_paths=4, rounds=10, seed=5)
+    assert (cal.safety_stock >= 0).all()
+    assert (cal.reorder_point == np.ceil(cal.d_mean * cal.lead_mean + cal.safety_stock)).all()
+    # on the same bootstrapped paths, every SKU now meets its class fill-rate target
+    target = cal.abc.map({"A": 0.99, "B": 0.97, "C": 0.92}).to_numpy()
+    served = demand = 0.0
+    for k in range(4):
+        path = bootstrap_demand(hist, seed=5 + k)
+        d = np.maximum(path.sum(1), 1)
+        served = served + simulate(cal, seed=1005 + k, demand_paths=path).fill_rate.to_numpy() * d
+        demand = demand + d
+    assert (served / demand >= target - 1e-9).all()

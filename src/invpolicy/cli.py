@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from .core import HOLDING_RATE, ORDER_COST, demand_history, make_skus, policy, rule_of_thumb, segment, simulate
+from .core import (HOLDING_RATE, ORDER_COST, calibrate_by_simulation, demand_history, make_skus, policy, rule_of_thumb,
+                   segment, simulate)
 
 
 def summarise(p: pd.DataFrame, sim: pd.DataFrame, gross_margin: float) -> dict:
@@ -30,26 +31,36 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--skus", type=int, default=300)
     ap.add_argument("--gross-margin", type=float, default=0.35)
+    ap.add_argument("--calibration-paths", type=int, default=20,
+                    help="demand paths bootstrapped from history for simulation-calibrated safety stock (0 = skip)")
     ap.add_argument("--out", default="reports")
     a = ap.parse_args(argv)
 
     skus = make_skus(a.skus)
-    seg = segment(skus, demand_history(skus))
+    hist = demand_history(skus)
+    seg = segment(skus, hist)
     policies = {
         "rule_of_thumb (2 wks cover, order 4 wks)": rule_of_thumb(seg),
         "flat 97% fill, ignores lead-time variability": policy(seg, {"A": 0.97, "B": 0.97, "C": 0.97}, use_lead_time_variability=False),
         "flat 97% fill, with lead-time variability": policy(seg, {"A": 0.97, "B": 0.97, "C": 0.97}),
         "segmented (A99/B97/C92) + lead-time variability": policy(seg),
     }
+    best_name = "segmented (A99/B97/C92) + lead-time variability"
+    if a.calibration_paths > 0:
+        best_name = "segmented + safety stock calibrated by simulation on bootstrapped history"
+        policies[best_name] = calibrate_by_simulation(policies["segmented (A99/B97/C92) + lead-time variability"], hist,
+                                                      n_paths=a.calibration_paths)
     results = {name: summarise(p, simulate(p), a.gross_margin) for name, p in policies.items()}
-    best = policies["segmented (A99/B97/C92) + lead-time variability"]
+    best = policies[best_name]
+    cols = ["sku", "abc", "xyz", "unit_cost", "d_mean", "lead_mean", "lead_cv"]
+    cols += ["safety_stock_formula"] if "safety_stock_formula" in best else []
     mix = pd.crosstab(seg.abc, seg.xyz).to_dict()
 
     out = Path(a.out)
     out.mkdir(exist_ok=True)
-    best[["sku", "abc", "xyz", "unit_cost", "d_mean", "lead_mean", "lead_cv", "safety_stock", "reorder_point", "order_qty"]] \
+    best[cols + ["safety_stock", "reorder_point", "order_qty"]] \
         .round(2).to_csv(out / "reorder_parameters.csv", index=False)
-    report = {"skus": len(seg), "abc_xyz_mix": mix, "policies": results}
+    report = {"skus": len(seg), "abc_xyz_mix": mix, "policies": results, "parameters_exported_from": best_name}
     (out / "report.json").write_text(json.dumps(report, indent=2, default=float))
     print(json.dumps(report, indent=2, default=float))
 
